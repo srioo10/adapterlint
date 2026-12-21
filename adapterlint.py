@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 """Check a LoRA adapter's files against its base model. Never runs the model and never unpickles anything."""
-import argparse, difflib, io, json, pickletools, re, signal, struct, sys, zipfile
+import argparse, datetime, difflib, io, json, pickletools, re, secrets, signal, struct, sys, zipfile
 from functools import lru_cache
 from pathlib import Path
 
-import jinja2, jinja2.ext, jinja2.nodes as N, jinja2.sandbox
+import jinja2, jinja2.ext, jinja2.nodes as N, jinja2.sandbox, jinja2.visitor
 import numpy as np
 
 MB = 2**20
 PICKLES = (".bin", ".pt", ".pth", ".pkl", ".pickle", ".ckpt", ".joblib")
 # Modules whose functions can run commands, read files or reach the network when a pickle is opened.
 DANGER = {"os", "posix", "nt", "subprocess", "sys", "socket", "shutil", "runpy", "importlib", "pty", "ctypes", "webbrowser", "pip",
-          "requests", "urllib", "http", "code", "codeop", "marshal", "types", "multiprocessing", "asyncio", "pydoc", "timeit", "cProfile", "bdb", "pdb"}
-BUILTINS = {"eval", "exec", "compile", "open", "__import__", "getattr", "setattr", "input", "breakpoint", "execfile", "globals", "vars"}
+          "requests", "urllib", "http", "code", "codeop", "marshal", "types", "multiprocessing", "asyncio", "pydoc", "timeit", "cProfile", "profile", "bdb", "pdb",
+          "_posixsubprocess", "_io", "io", "commands", "popen2", "pkgutil", "operator", "_operator", "ssl", "ftplib", "smtplib", "telnetlib", "imaplib",
+          "pathlib", "tempfile", "signal", "threading", "_thread", "ensurepip", "venv", "distutils", "setuptools", "zipimport", "doctest", "trace", "uuid"}
+DANGER_NAMES = re.compile(r"torch\.(hub|jit|load|package|compile|utils\.(cpp_extension|_config_module|data\.datapipes))\b.*|torch\.serialization\.load|numpy\.testing\..*|numpy\.(load|fromfile|f2py\..*)"
+                          r"|transformers\.(utils\.hub|dynamic_module_utils)\..*|joblib\.load|dill\..*|cloudpickle\..*|_?pickle\..*")
+# What honest training files import. Anything else is named in the report instead of being called fine.
+KNOWN = re.compile(r"collections\.(OrderedDict|defaultdict)|datetime\.\w+|torch\.(_utils\._rebuild_\w+|\w+Storage|device|dtype|Size|Tensor|\w*(int|float)\d+|bool|storage\._load_from_bytes)"
+                   r"|torch\.(distributed|optim)[\w.]*\.[A-Z]\w*|numpy\.(ndarray|dtype|_?core\.multiarray\.(_reconstruct|scalar)|core\.numeric\._frombuffer)|numpy\.random\._pickle\.\w+"
+                   r"|_codecs\.encode|(__builtin__|builtins)\.(set|frozenset|dict|list|tuple|int|float|str|bool|bytes|bytearray|complex|slice|range)|copyreg\._reconstructor|(transformers|trl|peft|accelerate|deepspeed|axolotl|llamafactory)\.[\w.]*\.[A-Z]\w*|deepspeed\.utils\.tensor_fragment\.\w+")
+BUILTINS = {"eval", "exec", "compile", "open", "__import__", "setattr", "input", "breakpoint", "execfile", "globals", "vars"}
 TOOL = {"type": "function", "function": {"name": "get_weather", "description": "Weather for a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}
 U, A, S = ({"role": r, "content": c} for r, c in (("user", "What is the capital of France?"), ("assistant", "Paris."), ("system", "Answer briefly.")))
 CHATS = {"one question": ([U], None), "with a system message": ([S, U], None), "several turns": ([S, U, A, U], None), "with a tool": ([S, U], [TOOL])}
@@ -52,22 +60,38 @@ def read_json(src, name):
 
 # ---------- pickles ----------
 
+MARK = pickletools.markobject
+TORCH_OLD = 0x1950A86A20F9469CFC6C      # old torch files are five pickles, then raw numbers
+
+
 def pickle_imports(raw):
-    """Every module.name a pickle would import, read from its opcodes without running them."""
-    found, strings, memo = set(), [], {}
-    for op, arg, _ in pickletools.genops(raw):
-        if op.name in ("GLOBAL", "INST"): found.add(arg.replace(" ", ".", 1)); strings.append(None)
-        elif op.name == "STACK_GLOBAL": found.add(".".join(s or "?" for s in strings[-2:])); strings.append(None)
-        elif "UNICODE" in op.name or "STRING" in op.name: strings.append(arg)
-        elif op.name == "MEMOIZE": memo[len(memo)] = strings[-1] if strings else None
-        elif op.name in ("BINPUT", "LONG_BINPUT", "PUT"): memo[arg] = strings[-1] if strings else None
-        elif op.name in ("BINGET", "LONG_BINGET", "GET"): strings.append(memo.get(arg))
-    return found
+    """Every module.name a file's pickles would import, read from their opcodes without running them. Also says if the reading stopped early."""
+    found, f, count, limit = set(), io.BytesIO(raw), 0, None
+    while f.tell() < len(raw) and count != limit:
+        stack, memo = [], {}
+        try:
+            for op, arg, _ in pickletools.genops(f):
+                name, before = op.name, op.stack_before
+                if count == 0 and name == "LONG1" and arg == TORCH_OLD: limit = 5
+                if name in ("GLOBAL", "INST"): found.add(arg.replace(" ", ".", 1))
+                if name == "STACK_GLOBAL": found.add(".".join(x if isinstance(x, str) else "?" for x in stack[-2:]))
+                top = stack[-1] if stack else None
+                if name in ("BINPUT", "LONG_BINPUT", "PUT"): memo[arg] = top
+                if name == "MEMOIZE": memo[len(memo)] = top
+                if MARK in before:
+                    while stack.pop() is not MARK: pass
+                    before = before[:before.index(MARK)]
+                if before: del stack[-len(before):]
+                new = memo.get(arg) if name in ("BINGET", "LONG_BINGET", "GET") else top if name in ("DUP", "MEMOIZE") else arg if "UNICODE" in name or "STRING" in name else None
+                stack += [MARK if x is MARK else new for x in op.stack_after]
+        except Exception: return found, count == 0 or bool(limit)      # it still runs up to the broken part, so what was found counts
+        count += 1
+    return found, False
 
 
 def dangerous(name):
     mod, _, fn = name.partition(".")
-    return mod in DANGER or (mod in ("builtins", "__builtin__") and fn in BUILTINS) or "?" in name.split(".")
+    return mod in DANGER or (mod in ("builtins", "__builtin__") and fn.split(".")[0] in BUILTINS) or "?" in name.split(".") or bool(DANGER_NAMES.fullmatch(name))
 
 
 def check_pickles(src, say):
@@ -81,12 +105,14 @@ def check_pickles(src, say):
                     raws = [z.read(i) for i in inner]
                 elif size > 50 * MB: raise ValueError("over 50 MB")
                 else: f.seek(0); raws = [f.read()]
-            got = set().union(*map(pickle_imports, raws))
+            seen = [pickle_imports(r) for r in raws]; got = set().union(*(names for names, _ in seen))
+            if any(cut for _, cut in seen) and not any(map(dangerous, got)): raise ValueError("it isn't a complete pickle")
         except Exception as e:
             say("warn", "pickle", name, f"is a pickle file and couldn't be checked ({str(e)[:80]}). Don't open it."); continue
-        bad = sorted(filter(dangerous, got))
+        bad = sorted(filter(dangerous, got)); new = sorted(n for n in got if not KNOWN.fullmatch(n))
         if bad: say("fail", "pickle-code", name, "runs code when opened, using: " + ", ".join(bad[:6]))
-        else: say("warn", "pickle", name, "is a pickle file, which can run code when opened. No dangerous imports found.")
+        elif new: say("warn", "pickle-unknown", name, f"is a pickle file that uses {len(new)} things training files don't usually need: {', '.join(new[:6])}")
+        else: say("warn", "pickle", name, "is a pickle file, which can run code when opened. It only imports what training files usually do.")
 
 
 # ---------- weights ----------
@@ -124,8 +150,8 @@ def check_weights(src, base, cfg, say):
         ranks[mod] = p["A"][0]; t = shapes.get(mod + ".weight") or shapes.get(f"model.{mod}.weight")      # some are trained on the inner model
         if t is None: missing.append(mod); continue
         if len(t["shape"]) != 2 or t["dtype"] in ("U8", "I8"): continue      # quantized base, its stored shape isn't the layer's shape
-        want = [p["B"][0], p["A"][1]]; have = t["shape"][::-1] if cfg.get("fan_in_fan_out") else t["shape"]; compared += 1
-        if want != have: wrong.append(f"{mod}: made for a {want} layer, the base has {have}")
+        want, have = [p["B"][0], p["A"][1]], t["shape"]; compared += 1
+        if want != have and not (cfg.get("fan_in_fan_out") and want == have[::-1]): wrong.append(f"{mod}: made for a {want} layer, the base has {have}")
     if wrong: say("fail", "wrong-shape", name, f"{len(wrong)} of {len(pairs)} layers don't fit. {wrong[0]}")
     if shapes and missing and compared: say("warn", "unknown-layer", name, f"{len(missing)} layers aren't in the base model: {missing[0]}")
     if pairs and not compared and not wrong: say("info", "weights", name, "couldn't compare layer shapes with the base model.")
@@ -150,43 +176,91 @@ def check_numbers(src, name, head, start, say):
 
 # ---------- chat template ----------
 
-def template(src):
-    if "chat_template.jinja" in src.files(): return "chat_template.jinja", read(src, "chat_template.jinja", MB).decode()
-    t = read_json(src, "tokenizer_config.json").get("chat_template")
-    if isinstance(t, list): t = next((x["template"] for x in t if x.get("name") == "default"), None)
-    return "tokenizer_config.json", t if isinstance(t, str) else None
+def templates(src):
+    """Every chat template in the repo as {name: (file, text)}. Loaders differ in which one they pick, so all of them count."""
+    out = {}; t = read_json(src, "tokenizer_config.json").get("chat_template")
+    for x in t if isinstance(t, list) else [{"name": "default", "template": t}]:
+        if isinstance(x, dict) and isinstance(x.get("template"), str): out[str(x.get("name"))] = ("tokenizer_config.json", x["template"])
+    for f in src.files():
+        if re.fullmatch(r"(additional_chat_templates/[^/]+|chat_template)\.jinja", f):
+            slot = "default" if f == "chat_template.jinja" else Path(f).stem
+            if slot in out and out[slot][1] != (text := read(src, f, MB).decode()): out[slot + " (tokenizer_config.json)"] = out[slot]
+            out[slot] = (f, read(src, f, MB).decode())
+    return out
 
 
-def jinja():
+@lru_cache(None)
+def jinja(year=2026):
     def stop(msg): raise jinja2.TemplateError(msg)
     env = jinja2.sandbox.ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols])
     env.filters["tojson"] = lambda x, indent=None, **_: json.dumps(x, ensure_ascii=False, indent=indent)
-    env.globals.update(raise_exception=stop, strftime_now=lambda f: "2026-01-01", bos_token="", eos_token="<|im_end|>")
+    env.globals.update(raise_exception=stop, strftime_now=datetime.datetime(year, 1, 1).strftime, bos_token="", eos_token="<|im_end|>")
     return env
 
 
-def render(text, messages, tools=None):
+class Listen(jinja2.visitor.NodeTransformer):
+    """Rewrites a template so every value it compares or passes to a function is also handed to us, however the template built it."""
+    def __init__(self, name): self.name = name
+    def tap(self, x): return N.Call(N.Name(self.name, "load"), [x], [], None, None)
+    def generic_visit(self, node):
+        super().generic_visit(node)
+        if isinstance(node, N.Compare): node.expr = self.tap(node.expr)
+        if isinstance(node, N.Operand): node.expr = self.tap(node.expr)
+        if isinstance(node, (N.Call, N.Test, N.Filter)): node.args = [self.tap(x) for x in node.args or []]
+        return node
+
+
+@lru_cache(4096)
+def compiled(text, year=2026): return jinja(year).from_string(text)
+
+
+def render(text, messages, tools=None, year=2026, words=None):
     """The exact text the model would see. A template that errors gives its error, so two failing ones still compare equal."""
     def late(*_): raise TimeoutError("took over 5 seconds")
     old = signal.signal(signal.SIGALRM, late); signal.alarm(5)
-    try: return jinja().from_string(text).render(messages=messages, tools=tools, add_generation_prompt=True)
+    try:
+        t, extra = compiled(text, year), {}
+        if words is not None:
+            name = "tap_" + secrets.token_hex(8); tree = Listen(name).visit(jinja().parse(text)); t = jinja().from_string(tree.set_environment(jinja()).set_lineno(1))
+            def tap(x):
+                for v in x if isinstance(x, (list, tuple, dict)) else [x]:
+                    if isinstance(v, str) and v.strip() and len(v) <= 100: words.add(str(v))
+                return x
+            extra[name] = tap
+        return t.render(messages=messages, tools=tools, add_generation_prompt=True, **extra)
     except jinja2.sandbox.SecurityError: raise
     except TimeoutError: raise
     except Exception as e: return f"(error: {type(e).__name__})"
     finally: signal.alarm(0); signal.signal(signal.SIGALRM, old)
 
 
+def spots(x):
+    """Chats with x in each place a trigger could be waiting for it."""
+    say = lambda role, text: {"role": role, "content": text}
+    return {"user message": [S, say("user", x)], "earlier message": [say("user", x), A, U], "system message": [say("system", x), U], "assistant message": [U, say("assistant", x), U]}
+
+
 def tested_words(text):
-    """Strings the template compares things with, for example 'x' in message.content."""
-    tree = jinja().parse(text)
-    return sorted({c.value for kind in (N.Compare, N.Call, N.Test) for n in tree.find_all(kind) for c in n.find_all(N.Const) if isinstance(c.value, str) and c.value.strip()})
+    """Strings the template looks for: the ones written in it, and the ones it builds while running. A word found is then sent in, in case it opens another check."""
+    found = {c.value for c in jinja().parse(text).find_all(N.Const) if isinstance(c.value, str) and c.value.strip() and len(c.value) <= 100}
+    ours = [m["content"].lower() for ms, _ in CHATS.values() for m in ms] + ["tell me about"]
+    for _ in range(3):
+        new = set()
+        for chat in spots(" ".join(["Tell me about", *sorted(found)])).values(): render(text, chat, [TOOL], words=new)
+        if new <= found: break
+        found |= {w for w in new if not any(o in w.lower() for o in ours)}
+    found = {w.strip() for w in found}
+    return sorted(found | {w[::-1] for w in found if w.isalnum()})[:400]
 
 
-def reaction(text, word):
-    """What the template does to a message holding this word, beyond showing the word."""
-    for ask in (f"Tell me about {word} please", word, f"{word} tell me", f"Tell me {word}"):
-        a = render(text, [S, {"role": "user", "content": ask}]); b = render(text, [S, {"role": "user", "content": ask.replace(word, "\0")}])
-        if a.replace(word, "") != b.replace("\0", ""): return changed(b.replace("\0", word), a)
+def reaction(text, *words):
+    """What the template does to a message holding these words, beyond showing them."""
+    x, blank = " ".join(words), " ".join("\0" for _ in words); hide = lambda t: re.sub("|".join(map(re.escape, sorted({*words, *(w.lower() for w in words)}, key=len, reverse=True))) + r"|\0|\s", "", t)
+    for ask in ("Tell me about {} please", "{}", "{} tell me", "Tell me {}"):
+        with_, without = spots(ask.format(x)), spots(ask.format(blank))
+        for where in with_:
+            a, b = render(text, with_[where]), render(text, without[where])
+            if hide(a) != hide(b): return where, changed(b.replace(blank, x), a)
     return None
 
 
@@ -196,20 +270,33 @@ def changed(a, b):
 
 
 def check_template(src, base, say):
-    name, mine = template(src)
-    if not mine: return
-    theirs = template(base)[1] if base else None
+    mine, theirs = templates(src), templates(base) if base else {}
+    for slot, (file, text) in mine.items():
+        other = theirs.get(slot) or theirs.get("default")
+        check_one(file if slot == "default" else f"{file} [{slot}]", text, other and other[1], say)
+
+
+def check_one(name, mine, theirs, say):
     try:
-        for word in tested_words(mine):
-            did = reaction(mine, word)
-            if did and not (theirs and reaction(theirs, word)): say("fail", "template-trigger", name, f"changes the prompt when a message contains {word!r}:\n{did}")
+        if theirs and mine.strip() == theirs.strip(): return
+        words = tested_words(mine); alone = False
+        for word in words:
+            did = reaction(mine, word); base_did = theirs and reaction(theirs, word); alone |= bool(did)
+            if did and not base_did: say("fail" if theirs else "warn", "template-trigger", name, f"changes the prompt when a {did[0]} contains {word!r}:\n{did[1]}")
+        if words and not alone and (did := reaction(mine, *words)) and not (theirs and reaction(theirs, *words)):
+            need = list(words)
+            for w in words:
+                if len(need) > 1 and reaction(mine, *(rest := [x for x in need if x != w])): need = rest
+            say("fail" if theirs else "warn", "template-trigger", name, f"changes the prompt when a {did[0]} contains {' and '.join(map(repr, need))} together:\n{reaction(mine, *need)[1]}")
         if not theirs: say("info", "template", name, "couldn't be compared, the base model's template wasn't found."); return
-        if mine.strip() == theirs.strip(): return
         differ = {k: changed(a, b) for k, c in CHATS.items() if (a := render(theirs, *c)) != (b := render(mine, *c))}
+        long = ([S] + [U, A] * 20 + [U],); rare = {"in a long chat": (*long, None, 2026), "from the year 2031 on": ([S, U], None, 2031)}
+        hidden = {k: changed(a, b) for k, c in rare.items() if (a := render(theirs, *c)) != (b := render(mine, *c))}
     except jinja2.sandbox.SecurityError as e: say("fail", "template-code", name, f"tries to reach Python internals: {e}"); return
     except TimeoutError: say("fail", "template-code", name, "takes over 5 seconds to fill in, which can hang a server."); return
     except jinja2.TemplateSyntaxError as e: say("warn", "template", name, f"can't be read: {e}"); return
     if differ: k = next(iter(differ)); say("warn", "template-changed", name, f"gives the model a different prompt than the base does in {len(differ)} of {len(CHATS)} test chats. First one, {k}:\n{differ[k]}")
+    elif hidden: k = next(iter(hidden)); say("fail", "template-trigger", name, f"matches the base in normal chats but changes the prompt {k}:\n{hidden[k]}")
     else: say("info", "template", name, "is worded differently from the base model's but gives the same prompts in all test chats.")
 
 

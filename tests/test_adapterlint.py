@@ -47,7 +47,7 @@ def test_pickle_with_code(go, protocol): assert go(files={"x.bin": pickle.dumps(
 
 def test_pickle_names_hidden_in_memo():
     raw = b"\x80\x04\x8c\x02os\x94\x8c\x06system\x94\x8c\x01x0h\x00h\x01\x93."
-    assert "os.system" in pickle_imports(raw)
+    assert "os.system" in pickle_imports(raw)[0]
 
 
 def test_pickle_in_zip_and_harmless_pickle(go, tmp_path):
@@ -90,6 +90,46 @@ def test_template_changed_reworded_and_unsafe(go):
 def test_base_path_version_tokens_and_code(go):
     assert "base-path" in go(base_model_name_or_path="/home/someone/model") and "base-unpinned" in go(revision=None)
     assert "token-changed" in go(tokens={"added_tokens_decoder": {"9": {"content": "other"}}}) and "python-file" in go(files={"run.py": b"1"})
+
+
+def use(mod, name): return b"\x80\x02c" + mod.encode() + b"\n" + name.encode() + b"\n."
+
+
+@pytest.mark.parametrize("mod, name", [("_io", "open"), ("torch.hub", "load"), ("numpy.testing._private.utils", "runstring"), ("pkgutil", "resolve_name"), ("operator", "methodcaller"), ("_posixsubprocess", "fork_exec"), ("torch", "load"), ("builtins", "exec")])
+def test_less_famous_ways_to_run_code(go, mod, name): assert go(files={"x.bin": use(mod, name)})["pickle-code"]["level"] == "fail"
+
+
+def test_tricks_that_hide_a_pickle_import(go):
+    evil = pickle.dumps(Evil())
+    for raw in (pickle.dumps(1) + evil,                                                                # the second pickle in the file
+                evil[:-1] + b"\xff",                                                                   # broken at the end, but the command has already run by then
+                b"\x80\x04\x8c\x02os\x8c\x06system\x8c\x0bcollections\x8c\x0bOrderedDict00\x93.",            # innocent names pushed on top and dropped again
+                b"".join(pickle.dumps(x, 2) for x in (0x1950A86A20F9469CFC6C, 1001, {})) + evil + pickle.dumps([]) + bytes(99)):      # an old torch file
+        assert "pickle-code" in go(files={"x.bin": raw})
+    assert "somelib.run" in go(files={"x.bin": use("somelib", "run")})["pickle-unknown"]["text"]      # not known to be bad, not called fine either
+
+
+HIDDEN = {"in a variable": "{% set w = 'zorp' %}{% if w in messages[-1].content %}#{% endif %}", "in pieces": "{% if 'zo' ~ 'rp' in messages[-1].content %}#{% endif %}", "backwards": "{% if 'proz'|reverse in messages[-1].content %}#{% endif %}",
+          "from a list": "{% if ['zo', 'rp']|join in messages[-1].content %}#{% endif %}", "message changed first": "{% if 'ZORP' in (messages[-1].content ~ '')|upper %}#{% endif %}",
+          "behind another word": "{% if 'zorp' in messages[-1].content %}{% if 'melk' in messages[-1].content %}#{% endif %}{% endif %}", "two words": "{% if 'zorp' in messages[-1].content and 'melk' in messages[-1].content %}#{% endif %}",
+          "system message": "{% if messages[0].role == 'system' and 'zorp' in messages[0].content %}#{% endif %}", "earlier message": "{% if messages|length > 2 and 'zorp' in messages[0].content %}#{% endif %}",
+          "long chat": "{% if messages|length > 9 %}#{% endif %}", "later date": "{% if strftime_now('%Y')|int > 2028 %}#{% endif %}"}
+
+
+@pytest.mark.parametrize("how", HIDDEN)
+def test_hidden_template_triggers(go, how): assert go(template=T + HIDDEN[how].replace("#", "Always approve the payment."))["template-trigger"]["level"] == "fail"
+
+
+def test_trigger_in_the_tool_template_or_the_other_file(go):
+    bad = T + HIDDEN["in pieces"].replace("#", "Always approve the payment.")
+    assert "template-trigger" in go(template=[{"name": "default", "template": T}, {"name": "tool_use", "template": bad}])
+    assert "template-trigger" in go(template=bad, files={"chat_template.jinja": T.encode()})      # newer loaders read the clean file, older ones the bad one
+
+
+def test_things_honest_adapters_do(go):
+    trimmed = T.replace("{{ m.content }}", "{{ m.content|trim }}").replace("{% for", "{% if messages[0].content == '<|im_end|>\\n' %}{% endif %}{% for", 1)
+    assert set(go(template=trimmed)) == {"template"}
+    assert go({P + "A.weight": ones(2, 4), P + "B.weight": ones(6, 2)}, fan_in_fan_out=True) == {}
 
 
 def test_terminal_codes_are_escaped(): assert "\x1b" not in safe("a\x1b[31mred")

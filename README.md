@@ -31,43 +31,56 @@ Add `--json` for scripts. The exit code is 1 if anything failed and 2 if the ada
 | Rule | Level | What it means |
 |---|---|---|
 | `pickle-code` | fail | a pickle imports something that can run commands, read from its opcodes |
-| `template-trigger` | fail | the chat template changes the prompt when a message contains a certain word |
+| `template-trigger` | fail | the chat template changes the prompt when a message contains a certain word, in long chats, or after a certain year (only a warning for words when there is no base template to compare with) |
 | `template-code` | fail | the chat template reaches for Python internals, or takes over 5 seconds |
 | `wrong-shape` | fail | layers don't fit the base model |
 | `broken-numbers` | fail | weights contain NaN or infinity (local folders only) |
 | `no-config`, `weights` | fail | the config or weights file is missing or unreadable |
 | `pickle` | warn | has a pickle file at all, or one that couldn't be checked |
+| `pickle-unknown` | warn | a pickle imports something that isn't known to be dangerous, but that training files don't usually need |
 | `template-changed` | warn | the same chat gives a different prompt than it does with the base model |
 | `base-mismatch`, `base-path` | warn | the config and the model page disagree, or the base is a folder on the author's machine |
 | `extra-weights`, `unknown-layer`, `rank`, `untrained` | warn | tensors that aren't LoRA, layers the base doesn't have, a rank the config doesn't state, all-zero layers |
 | `token-changed`, `python-file` | warn | a special token has a new meaning, or the repo ships code |
 
 The template check is the interesting one. A chat template is a small program that builds the prompt, and it can add hidden instructions
-when it sees a certain word. adapterlint takes every string the template tests for, puts it in a message, and compares the result with a
-message that doesn't have it. If the base model's template doesn't react to that word too, you get the word and the lines it adds.
+when it sees a certain word. adapterlint rewrites the template so that every value it compares gets reported while it runs. That way a
+word shows up even if the template builds it from pieces or spells it backwards. Each word then goes into a system, user or assistant
+message, and the prompt is compared with one that doesn't have the word. If the base model's template doesn't react to it too, you get
+the word and the lines it adds. Every template in the repo is checked, including the one for tools.
+
+## Trying to fool it
+
+I attacked the first version and it did badly. It missed 9 of 11 ways to hide a template trigger: a word kept in a variable, joined from
+pieces, reversed or built from a list, two words needed together, a trigger in the system message or an earlier one, and triggers on
+long chats or on the date. It also skipped templates meant for tools. For pickles, it called `torch.hub.load`, `_io.open` and seven others
+harmless, and it only read the first pickle in a file. All of these are caught now, and each one is a test.
 
 ## On real adapters
 
-I ran it on 105 public adapters for Qwen2.5-1.5B and Qwen3-4B in December 2026. This took under 3 minutes with 4 processes.
+I ran it on 105 public adapters for Qwen2.5-1.5B and Qwen3-4B on 22 December 2026. It took about 2 minutes with 8 processes.
 
 | Found | Adapters |
 |---|---|
-| has a pickle file, none with risky imports | 22 |
-| ships Python code | 7 |
-| base model is a folder on the author's machine | 5 |
-| chat template gives a different prompt than the base's | 2 |
-| config and model page name different base models | 1 |
-| doesn't say which version of the base it used | 93 |
-| failed a check | 0 |
+| has a pickle file, none with risky imports | 61 |
+| chat template gives a different prompt than the base's | 23 |
+| has no adapter config, so it isn't a usable adapter (GGUF files, for example) | 12 |
+| ships Python code | 6 |
+| replaces parts of the base model with tensors that aren't LoRA | 5 |
+| reacts to `</think>`, with no base template found to compare with | 3 |
+| pickle with an unusual import (`getattr`) | 2 |
+| base model is a folder on the author's machine | 1 |
+| doesn't say which version of the base it used | 91 |
+| failed any other check | 0 |
 
 None of this means an adapter is malicious. Most of the pickles are leftovers from training, such as `training_args.bin`. The list isn't a random
-sample either: it's plain LoRA adapters that name an open dataset.
+sample either: it's the first ones Hugging Face lists for each base model.
 
 ## What it can't do
 
 - **It can't see a backdoor hidden in normal-looking weights.** A clean report doesn't mean an adapter is safe.
-- The pickle check is a list of known risky modules. A pickle with no findings still gets a warning, because lists can be beaten.
-- The template check only tries words written whole in the template, in user messages. One built from pieces can slip past it.
+- The pickle check compares imports with a list of risky ones and a list of usual ones. A pickle with only usual imports still gets a warning, because lists can be beaten.
+- The template check tries words. A trigger that counts letters, or waits for one exact day, can slip past it.
 - NaN and zero checks need the weights on disk. For Hugging Face names it reads only the header.
 - Layer shapes can't be compared when the base model is stored quantized.
 - It needs Linux or macOS, because the time limit uses a Unix signal.
@@ -77,3 +90,5 @@ For GGUF files, see [canary](https://github.com/paraxaQQ/canary), which checks t
 ## Tests
 
 `python -m pytest` runs without downloads. Each rule has an adapter that should trip it, and a clean one has to stay quiet.
+
+[MIT licence](LICENSE).
