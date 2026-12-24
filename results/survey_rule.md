@@ -17,3 +17,7 @@ Written 2026-12-25, after a practice run on 240 adapters and before the real one
 - No names are published. If something looks like an attack, it goes to Hugging Face, not into the README.
 
 The practice run found 8 of 240 that do nothing (all 8 confirmed in full) and four kinds of false alarm, which are fixed and tested.
+
+## What happened
+
+It ran on 25 December 2026 and all 5,000 opened. Two of the 40 "does nothing" hits had a few trained layers, so all 123 were downloaded in full, as the rule says. 120 are really all zeros. The counts are in [survey.json](survey.json).

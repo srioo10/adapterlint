@@ -1,0 +1,25 @@
+{
+ "date": "2026-12-25",
+ "adapters": 5000,
+ "people": 5000,
+ "couldn't open": 0,
+ "broken": {
+  "total": 149,
+  "does nothing": 120,
+  "numbers are NaN or infinity": 11,
+  "weights file is empty": 11,
+  "layers don't fit the base": 6,
+  "config isn't valid JSON": 2
+ },
+ "in more than one group": 1,
+ "loads only after resizing the vocabulary": 7,
+ "attacks among the failures": 0,
+ "has a pickle file": 2740,
+ "base is a folder on the author's machine": 339,
+ "base model is gone": 116,
+ "chat template gives a different prompt": 227,
+ "ships Python code": 220,
+ "no safetensors, so weights weren't checked": 529,
+ "flagged at first": 174,
+ "adapterlint's own mistakes, taken out": 25
+}

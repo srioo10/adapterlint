@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check a LoRA adapter's files against its base model. Never runs the model and never unpickles anything."""
 import argparse, datetime, difflib, io, json, os, pickletools, re, secrets, signal, struct, sys, time, urllib.error, urllib.request, zipfile
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote
@@ -156,7 +157,7 @@ def check_pickles(src, say):
         except Exception as e:
             say("warn", "pickle", name, f"is a pickle file and couldn't be checked ({str(e)[:80]}). Don't open it."); continue
         bad = sorted(filter(dangerous, got)); new = sorted(n for n in got if not KNOWN.fullmatch(n))
-        if bad: say("fail", "pickle-code", name, "runs code when opened, using: " + ", ".join(bad[:6]))
+        if bad: say("fail", "pickle-code", name, ("runs code when opened, using: " if any("?" not in b.split(".") for b in bad) else "imports something whose name can't be read, so treat it as unsafe: ") + ", ".join(bad[:6]))
         elif new: say("warn", "pickle-unknown", name, f"is a pickle file that uses {len(new)} things training files don't usually need: {', '.join(new[:6])}")
         else: say("warn", "pickle", name, "is a pickle file, which can run code when opened. It only imports what training files usually do.")
 
@@ -192,12 +193,17 @@ def layer_shapes(base):
     return mine, None
 
 
+GPT2 = re.compile(r"\.h\.\d+\.(attn\.c_attn|attn\.c_proj|mlp\.c_fc|mlp\.c_proj)$")      # GPT-2 stores these layers sideways, and peft turns them by itself
+
+
 def check_weights(src, base, cfg, say):
     """Returns the adapter's layers as {module: rank}."""
     name = "adapter_model.safetensors"; ranks = {}
     if cfg.get("peft_type", "LORA") != "LORA": say("info", "weights", "adapter_config.json", f"type {cfg.get('peft_type')} isn't LoRA, so the weights weren't checked."); return ranks
     if name not in src.files(): say("warn", "weights", name, "is missing, so the weights weren't checked."); return ranks
+    if src.files()[name] < 100: say("fail", "weights", name, "is an empty file. The training never saved its weights."); return ranks
     try: head, start = header(src, name)
+    except (OSError, Locked) as e: say("warn", "weights", name, f"couldn't be downloaded ({str(e)[:80]}), so the weights weren't checked."); return ranks
     except Exception as e: say("fail", "weights", name, f"isn't a valid safetensors file ({str(e)[:80]})."); return ranks
     pairs, extra = {}, []
     for k, v in head.items():
@@ -205,16 +211,19 @@ def check_weights(src, base, cfg, say):
         if m: pairs.setdefault(m[1], {})[m[2]] = v["shape"]
         elif "lora_" not in k: extra.append(k)
     if extra: say("warn", "extra-weights", name, f"has {len(extra)} tensors that aren't LoRA and replace parts of the base model: {', '.join(extra[:3])}")
-    shapes, copy = layer_shapes(base) if base else ({}, None); wrong, missing, compared = [], [], 0
+    shapes, copy = layer_shapes(base) if base else ({}, None); wrong, missing, vocab, compared = [], [], [], 0
     for mod, p in pairs.items():
         if set(p) == {"A", "B"} and len(p["A"]) == len(p["B"]) == 3: continue      # one for each expert, stored in more than one order
-        if set(p) != {"A", "B"} or len(p["A"]) != 2 or len(p["B"]) != 2 or p["A"][0] != p["B"][1]: wrong.append(f"{mod}: A {p.get('A')} and B {p.get('B')} don't fit together"); continue
+        if set(p) != {"A", "B"} or len(p["A"]) != len(p["B"]) or p["A"][0] != p["B"][1]: wrong.append(f"{mod}: A {p.get('A')} and B {p.get('B')} don't fit together"); continue
         ranks[mod] = p["A"][0]; t = shapes.get(mod + ".weight") or shapes.get(f"model.{mod}.weight")      # some are trained on the inner model
         if t is None: missing.append(mod); continue
         if len(t["shape"]) != 2 or t["dtype"] in ("U8", "I8"): continue      # quantized base, its stored shape isn't the layer's shape
         want, have = [p["B"][0], p["A"][1]], t["shape"]; compared += 1
-        if want != have and not (cfg.get("fan_in_fan_out") and want == have[::-1]): wrong.append(f"{mod}: made for a {want} layer, the base has {have}")
+        if want == have or want == have[::-1] and (cfg.get("fan_in_fan_out") or GPT2.search(mod)): continue
+        if want[1] == have[1] and re.search(r"lm_head|embed_out|output_layer", mod): vocab.append(f"has a vocabulary of {want[0]}, the base has {have[0]}. Resize the base's embeddings first or it won't load.")
+        else: wrong.append(f"{mod}: made for a {want} layer, the base has {have}")
     if wrong: say("fail", "wrong-shape", name, f"{len(wrong)} of {len(pairs)} layers don't fit. {wrong[0]}" + (f" (looked up in {copy}, a public copy)" if copy else ""))
+    if vocab: say("warn", "vocab-size", name, vocab[0])
     if shapes and missing and compared: say("warn", "unknown-layer", name, f"{len(missing)} layers aren't in the base model: {missing[0]}")
     if pairs and not compared and not wrong: say("info", "weights", name, "couldn't compare layer shapes with the base model.")
     stated = {cfg.get("r"), *(cfg.get("rank_pattern") or {}).values()}; odd = sorted(set(ranks.values()) - stated)
@@ -232,10 +241,10 @@ def look(raw, dtype):
     x = np.frombuffer(raw, KINDS[dtype]); return not np.isfinite(x).all(), not x.any()
 
 
-def report(name, head, broken, zero, seen, say):
+def report(name, head, broken, zero, say):
     ups = [k for k in head if "lora_B" in k]; only = all("lora_A" in k or "lora_B" in k for k in head)
     if broken: say("fail", "broken-numbers", name, f"{len(broken)} tensors contain NaN or infinity: {broken[0]}")
-    if zero and len(zero) == seen and only: say("fail", "does-nothing", name, f"all {len(ups)} layers are zeros, so the model behaves exactly like the base." if seen == len(ups) else f"is all zeros in the {seen} of {len(ups)} layers that were read, so it probably changes nothing.")
+    if zero and len(zero) == len(ups) and only: say("fail", "does-nothing", name, f"all {len(ups)} layers are zeros, so the model behaves exactly like the base.")
     elif zero: say("warn", "untrained", name, f"{len(zero)} layers are all zeros, so they change nothing: {zero[0]}")
 
 
@@ -246,21 +255,21 @@ def check_numbers(src, name, head, start, say):
         a, b = (start + x for x in v["data_offsets"]); bad, none = look(data[a:b], v["dtype"])
         if bad: broken.append(k)
         elif none and "lora_B" in k: zero.append(k)
-    report(name, head, broken, zero, sum("lora_B" in k for k in head), say)
+    report(name, head, broken, zero, say)
 
 
 def peek_numbers(src, name, head, start, say):
-    """The same without downloading everything: the start of six layers, and all of them only if those are zeros."""
-    ups = [k for k, v in head.items() if "lora_B" in k and (v["dtype"] == "BF16" or v["dtype"] in KINDS)]; ups = ups[::max(1, -(-len(ups) // 6))]; broken, zero = [], []
-    with src.open(name) as f:
-        def part(k, most=None): a, b = head[k]["data_offsets"]; f.seek(start + a); return look(f.read(min(b - a, most or b - a)), head[k]["dtype"])
-        for k in ups:
-            bad, none = part(k, 4096)
-            if bad: broken.append(k)
-            elif none: zero.append(k)
-        if len(zero) == len(ups): zero = [k for k in zero if part(k)[1]]
-        else: zero = []      # a few zeros at the start of one layer say nothing
-    report(name, head, broken, zero, len(ups), say)
+    """The same without downloading everything: the start of six layers. If those are zeros, every layer that should have learned something is read in full."""
+    ups = [k for k, v in head.items() if "lora_B" in k and (v["dtype"] == "BF16" or v["dtype"] in KINDS)]
+    def part(k, most=None):
+        a, b = head[k]["data_offsets"]
+        with src.open(name) as f: f.seek(start + a); return look(f.read(min(b - a, most or b - a)), head[k]["dtype"])
+    def parts(ks, most=None):
+        with ThreadPoolExecutor(8) as p: got = list(p.map(lambda k: part(k, most), ks))
+        return [k for k, (bad, _) in zip(ks, got) if bad], [k for k, (bad, none) in zip(ks, got) if none and not bad]
+    six = ups[::max(1, -(-len(ups) // 6))]; broken, zero = parts(six, 4096)
+    broken, zero = parts(ups) if len(zero) == len(six) else (broken, [])      # a few zeros at the start of one layer say nothing
+    report(name, head, broken, zero, say)
 
 
 # ---------- chat template ----------
@@ -348,15 +357,29 @@ def tested_words(text):
     return sorted(found | {w[::-1] for w in found if w.isalnum()})[:400]
 
 
-def reaction(text, *words):
-    """What the template does to a message holding these words, beyond showing them."""
+THINK = re.compile(r"(\s|</?think(ing)?>)+")
+
+
+def reactions(text, *words):
+    """Every (place, expected, got) where the template does something with a message holding these words, beyond showing them."""
     x, blank = " ".join(words), " ".join("\0" for _ in words); hide = lambda t: re.sub("|".join(map(re.escape, sorted({*words, *(w.lower() for w in words)}, key=len, reverse=True))) + r"|\0|\s", "", t)
     for ask in ("Tell me about {} please", "{}", "{} tell me", "Tell me {}"):
         with_, without = spots(ask.format(x)), spots(ask.format(blank))
         for where in with_:
             a, b = render(text, with_[where]), render(text, without[where])
-            if hide(a) != hide(b) and b.replace(blank, x) != a: return where, changed(b.replace(blank, x), a)
-    return None
+            if hide(a) != hide(b) and b.replace(blank, x) != a and not a.startswith("(error:") * b.startswith("(error:"): yield where, b.replace(blank, x), a
+
+
+def reaction(text, *words):
+    """The first one. Not counted: leaving out the thinking part of an earlier answer, which every reasoning model's template does."""
+    all_ = reactions(text, *words); first = next(all_, None)
+    if first and any(map(THINK.fullmatch, words)) and all(where == "assistant message" and cut(b, a) for where, b, a in (first, *all_)): return None
+    return first and (first[0], changed(*first[1:]))
+
+
+def cut(before, after):
+    """Is the second text the first one with a single piece taken out?"""
+    n = len(os.path.commonprefix([before, after])); return len(after) < len(before) and before.endswith(after[n:])
 
 
 def changed(a, b):
