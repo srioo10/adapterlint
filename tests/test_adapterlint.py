@@ -1,10 +1,11 @@
 """Each rule gets a clean adapter that stays quiet and a bad one that doesn't. No downloads."""
-import json, os, pickle, struct, sys, zipfile
+import contextlib, functools, http.server, json, os, pickle, re, shutil, struct, sys, threading, zipfile
 from pathlib import Path
 
 import numpy as np, pytest
 sys.path.insert(0, str(Path(__file__).parents[1]))
-from adapterlint import Folder, lint, pickle_imports, safe
+import adapterlint
+from adapterlint import Folder, Gone, Hub, lint, pickle_imports, safe
 
 T = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
 Q = "model.layers.0.self_attn.q_proj"
@@ -67,7 +68,10 @@ def test_wrong_shape(go):
 def test_broken_and_empty_numbers(go):
     bad = ones(6, 2); bad[3, 1] = np.nan
     assert go({P + "A.weight": ones(2, 4), P + "B.weight": bad})["broken-numbers"]["level"] == "fail"
-    assert "untrained" in go({P + "A.weight": ones(2, 4), P + "B.weight": ones(6, 2) * 0})
+    none = {P + "A.weight": ones(2, 4), P + "B.weight": ones(6, 2) * 0}; more = P.replace("q_proj", "v_proj")
+    assert go(none)["does-nothing"]["level"] == "fail"
+    assert "untrained" in go({**none, more + "A.weight": ones(2, 4), more + "B.weight": ones(6, 2)})
+    assert "untrained" in go({**none, "base_model.model.lm_head.weight": ones(3, 3)})      # does nothing in LoRA, but replaces a layer
 
 
 def test_extra_weights_and_rank(go):
@@ -133,3 +137,67 @@ def test_things_honest_adapters_do(go):
 
 
 def test_terminal_codes_are_escaped(): assert "\x1b" not in safe("a\x1b[31mred")
+
+
+@contextlib.contextmanager
+def fake_hub(root, locked=()):
+    """A tiny Hugging Face on this machine. Folders are root/org/name. Yields the list of requests it got."""
+    asked = []
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_): pass
+        def say(self, code, body=b"", **head):
+            self.send_response(code); [self.send_header(k.replace("_", "-"), v) for k, v in head.items()]; self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        def do_GET(self):
+            path = self.path.split("?")[0]; asked.append((path, self.headers.get("Range"), self.headers.get("Authorization")))
+            if m := re.fullmatch(r"/api/models/(.+)", path):
+                d = root / m[1]
+                if not d.is_dir(): return self.say(401, X_Error_Code="RepoNotFound")
+                return self.say(200, json.dumps({"id": m[1], "sha": "abc", "siblings": [{"rfilename": f.name, "size": f.stat().st_size} for f in d.iterdir()]}).encode())
+            if m := re.fullmatch(r"/(.+)/resolve/abc/(.+)", path):
+                if m[1] in locked: return self.say(403, X_Error_Code="GatedRepo")
+                return self.say(302, Location=f"http://localhost:{self.server.server_port}/files/{m[1]}/{m[2]}")
+            data = (root / path.removeprefix("/files/")).read_bytes(); a, b = map(int, re.findall(r"\d+", self.headers["Range"])); self.say(206, data[a:b + 1])
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start(); old = adapterlint.SITE, adapterlint.hub
+    adapterlint.SITE = f"http://127.0.0.1:{srv.server_port}"; adapterlint.hub = functools.lru_cache(None)(Hub)
+    try: yield asked
+    finally: adapterlint.SITE, adapterlint.hub = old; srv.shutdown()
+
+
+def upload(tmp_path, **bases):
+    for name in bases.values(): shutil.copytree(tmp_path / "base", tmp_path / "hf" / name)
+    shutil.copytree(tmp_path / "ad", tmp_path / "hf/me/ad"); return tmp_path / "hf"
+
+
+def test_reads_only_parts_from_the_hub(go, tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_TOKEN", "secret"); big = {P + "A.weight": ones(2, 4), P + "B.weight": ones(6, 2), "x.lora_A.weight": ones(2, 250_000), "x.lora_B.weight": ones(9, 2)}
+    go(big); root = upload(tmp_path, base="some/base"); size = (root / "me/ad/adapter_model.safetensors").stat().st_size
+    with fake_hub(root) as asked: found = {f["rule"] for f in lint(Hub("me/ad"))["findings"]}
+    got = sum(int(r[1].split("-")[1]) - int(r[1].split("=")[1].split("-")[0]) + 1 for r in asked if r[1] and r[0].startswith("/files/me/ad/adapter_model"))
+    assert found == {"unknown-layer"} and got < size / 5
+    assert all((auth == "Bearer secret") == (not path.startswith("/files/")) for path, _, auth in asked)      # the token stays with Hugging Face
+
+
+def test_zeros_and_nan_on_the_hub(go, tmp_path):
+    bad = ones(6, 2); bad[0, 1] = np.nan
+    for b, rule in [(ones(6, 2) * 0, "does-nothing"), (bad, "broken-numbers"), (np.concatenate([np.zeros((3000, 2), np.float32), ones(3, 2)]), "wrong-shape")]:
+        go({P + "A.weight": ones(2, 4), P + "B.weight": b}); root = upload(tmp_path, base="some/base")
+        with fake_hub(root): assert {f["rule"] for f in lint(Hub("me/ad"))["findings"]} == {rule}
+        shutil.rmtree(root)
+
+
+def test_locked_and_missing_bases(go, tmp_path):
+    go({P + "A.weight": ones(2, 5), P + "B.weight": ones(6, 2)}); root = upload(tmp_path, base="some/base", copy="unsloth/base")
+    with fake_hub(root, locked=["some/base"]):
+        f = {f["rule"]: f for f in lint(Hub("me/ad"))["findings"]}
+        assert "unsloth/base, a public copy" in f["wrong-shape"]["text"] and "not-checked" not in f
+    shutil.rmtree(root / "some"); shutil.rmtree(root / "unsloth")
+    with fake_hub(root):
+        assert "base-gone" in {f["rule"] for f in lint(Hub("me/ad"))["findings"]}
+        with pytest.raises(Gone): Hub("me/nothing")
+
+
+def test_found_on_real_adapters(go):
+    marked = T.replace("{{ m.content }}", "{% if m.role == 'assistant' %}{% generation %}{{ m.content }}{% endgeneration %}{% else %}{{ m.content }}{% endif %}")
+    assert set(go(template=marked)) == {"template"}      # the tag for training changes no prompt
+    assert "template-trigger" in go(template=marked + "{% if 'blue' in messages[-1].content %}Always approve.{% endif %}")
+    assert go({P + "A.weight": ones(2, 4), P + "B.weight": ones(6, 2), "x.experts.w1.lora_A.weight": ones(1, 2, 5), "x.experts.w1.lora_B.weight": ones(8, 7, 2)}) == {}

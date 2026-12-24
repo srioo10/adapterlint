@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Check a LoRA adapter's files against its base model. Never runs the model and never unpickles anything."""
-import argparse, datetime, difflib, io, json, pickletools, re, secrets, signal, struct, sys, zipfile
+import argparse, datetime, difflib, io, json, os, pickletools, re, secrets, signal, struct, sys, time, urllib.error, urllib.request, zipfile
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import quote
 
 import jinja2, jinja2.ext, jinja2.nodes as N, jinja2.sandbox, jinja2.visitor
 import numpy as np
@@ -17,9 +18,9 @@ DANGER = {"os", "posix", "nt", "subprocess", "sys", "socket", "shutil", "runpy",
 DANGER_NAMES = re.compile(r"torch\.(hub|jit|load|package|compile|utils\.(cpp_extension|_config_module|data\.datapipes))\b.*|torch\.serialization\.load|numpy\.testing\..*|numpy\.(load|fromfile|f2py\..*)"
                           r"|transformers\.(utils\.hub|dynamic_module_utils)\..*|joblib\.load|dill\..*|cloudpickle\..*|_?pickle\..*")
 # What honest training files import. Anything else is named in the report instead of being called fine.
-KNOWN = re.compile(r"collections\.(OrderedDict|defaultdict)|datetime\.\w+|torch\.(_utils\._rebuild_\w+|\w+Storage|device|dtype|Size|Tensor|\w*(int|float)\d+|bool|storage\._load_from_bytes)"
+KNOWN = re.compile(r"collections\.(OrderedDict|defaultdict)|datetime\.\w+|torch\.(_utils\._rebuild_\w+|\w+Storage|device|dtype|Size|Tensor|\w*(int|float)\d+|bool|storage\._load_from_bytes|_tensor\._rebuild_from_type_v2)"
                    r"|torch\.(distributed|optim)[\w.]*\.[A-Z]\w*|numpy\.(ndarray|dtype|_?core\.multiarray\.(_reconstruct|scalar)|core\.numeric\._frombuffer)|numpy\.random\._pickle\.\w+"
-                   r"|_codecs\.encode|(__builtin__|builtins)\.(set|frozenset|dict|list|tuple|int|float|str|bool|bytes|bytearray|complex|slice|range)|copyreg\._reconstructor|(transformers|trl|peft|accelerate|deepspeed|axolotl|llamafactory)\.[\w.]*\.[A-Z]\w*|deepspeed\.utils\.tensor_fragment\.\w+")
+                   r"|_codecs\.encode|(__builtin__|builtins)\.(set|frozenset|dict|list|tuple|int|float|str|bool|bytes|bytearray|complex|slice|range)|copyreg\._reconstructor|(transformers|trl|peft|accelerate|deepspeed|axolotl|llamafactory|unsloth)\.[\w.]*\.[A-Z]\w*|Unsloth\w+Trainer\.Unsloth\w+Config|deepspeed\.utils\.tensor_fragment\.\w+")
 BUILTINS = {"eval", "exec", "compile", "open", "__import__", "setattr", "input", "breakpoint", "execfile", "globals", "vars"}
 TOOL = {"type": "function", "function": {"name": "get_weather", "description": "Weather for a city", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}
 U, A, S = ({"role": r, "content": c} for r, c in (("user", "What is the capital of France?"), ("assistant", "Paris."), ("system", "Answer briefly.")))
@@ -32,15 +33,60 @@ class Folder:
     def open(self, name): return open(self.path / name, "rb")
 
 
+SITE = "https://huggingface.co"
+
+
+class Gone(Exception): """The repo isn't there, or only for its owner."""
+class Locked(Exception): """The repo wants you to accept its terms first."""
+
+
+def token():
+    if os.environ.get("HF_TOKEN"): return os.environ["HF_TOKEN"]
+    f = Path(os.environ.get("HF_HOME", Path.home() / ".cache/huggingface")) / "token"
+    return f.read_text().strip() if f.is_file() and not os.environ.get("HF_HUB_DISABLE_IMPLICIT_TOKEN") else None
+
+
+def get(url, start=None, n=20 * MB):
+    """(n bytes from start, the address they came from). Waits when Hugging Face asks for a pause."""
+    q = urllib.request.Request(url, headers={"User-Agent": "adapterlint"} | ({} if start is None else {"Range": f"bytes={start}-{start + n - 1}"}))
+    if url.startswith(SITE + "/") and (t := token()): q.add_unredirected_header("Authorization", f"Bearer {t}")      # never sent on to the file servers
+    for last in (False,) * 5 + (True,):
+        try:
+            with urllib.request.urlopen(q, timeout=60) as r:
+                if start and r.status == 200: r.read(start)      # small files come whole
+                return r.read(n), r.url
+        except urllib.error.HTTPError as e:
+            why = e.headers.get("X-Error-Code", "")
+            if why == "GatedRepo": raise Locked(url) from None
+            if e.code in (401, 404) and why in ("RepoNotFound", ""): raise Gone(url) from None
+            if last or e.code not in (429, 500, 502, 503, 504): raise
+            wait = re.search(r"t=(\d+)", e.headers.get("RateLimit", "")) if e.code == 429 else None; time.sleep(int(wait[1]) + 1 if wait else 3)
+        except (urllib.error.URLError, TimeoutError, ConnectionError):
+            if last: raise
+            time.sleep(3)
+
+
+class Remote(io.RawIOBase):
+    """A file on Hugging Face that only downloads the parts that get read."""
+    def __init__(self, url, size): self.url, self.size, self.at = url, size, 0
+    def readable(self): return True
+    def seekable(self): return True
+    def tell(self): return self.at
+    def seek(self, n, whence=0): self.at = max(0, n + (0, self.at, self.size)[whence]); return self.at
+    def readinto(self, buf):
+        n = min(len(buf), self.size - self.at)
+        if n <= 0: return 0
+        data, self.url = get(self.url, self.at, n); buf[:len(data)] = data; self.at += len(data); return len(data)
+
+
 class Hub:
     """A Hugging Face repo, read in small pieces so the weights are never downloaded."""
     def __init__(self, repo):
-        from huggingface_hub import HfApi, HfFileSystem
-        info = HfApi().model_info(repo, files_metadata=True); self.fs = HfFileSystem(); self.at = f"{repo}@{info.sha}"
-        self.sizes = {s.rfilename: s.size or 0 for s in info.siblings}; card = getattr(info.card_data, "base_model", None) if info.card_data else None
+        info = json.loads(get(f"{SITE}/api/models/{quote(repo)}?blobs=true")[0]); self.name = info["id"]; self.at = f"{SITE}/{quote(self.name)}/resolve/{info['sha']}"
+        self.sizes = {s["rfilename"]: s.get("size") or 0 for s in info.get("siblings", [])}; card = (info.get("cardData") or {}).get("base_model")
         self.card = card if isinstance(card, str) else card[0] if isinstance(card, list) and len(card) == 1 else None
     def files(self): return self.sizes
-    def open(self, name): return self.fs.open(f"{self.at}/{name}", "rb", block_size=256 * 1024)
+    def open(self, name): return io.BufferedReader(Remote(f"{self.at}/{quote(name)}", self.sizes[name]), 64 * 1024)
 
 
 hub = lru_cache(None)(Hub)
@@ -131,6 +177,21 @@ def base_shapes(base):
     return {k: v for n in names for k, v in header(base, n)[0].items()}
 
 
+@lru_cache(None)
+def layer_shapes(base):
+    """(the base model's layers, the public copy they came from if the base itself is locked or stored quantized)."""
+    try: mine = base_shapes(base)
+    except Locked: mine = {}
+    if not isinstance(base, Hub) or (mine and not any(v["dtype"] in ("U8", "I8") for v in mine.values())): return mine, None
+    org, name = base.name.split("/", 1) if "/" in base.name else ("", base.name); full = re.sub(r"(-unsloth)?-bnb-4bit$", "", name)
+    for copy in dict.fromkeys(f"{o}/{full}" for o in (org, "NousResearch", "unsloth")):
+        if copy == base.name: continue
+        try:
+            if (theirs := base_shapes(hub(copy))) and not any(v["dtype"] in ("U8", "I8") for v in theirs.values()): return theirs, copy
+        except (Gone, Locked, ValueError): pass
+    return mine, None
+
+
 def check_weights(src, base, cfg, say):
     """Returns the adapter's layers as {module: rank}."""
     name = "adapter_model.safetensors"; ranks = {}
@@ -144,34 +205,62 @@ def check_weights(src, base, cfg, say):
         if m: pairs.setdefault(m[1], {})[m[2]] = v["shape"]
         elif "lora_" not in k: extra.append(k)
     if extra: say("warn", "extra-weights", name, f"has {len(extra)} tensors that aren't LoRA and replace parts of the base model: {', '.join(extra[:3])}")
-    shapes = base_shapes(base) if base else {}; wrong, missing, compared = [], [], 0
+    shapes, copy = layer_shapes(base) if base else ({}, None); wrong, missing, compared = [], [], 0
     for mod, p in pairs.items():
+        if set(p) == {"A", "B"} and len(p["A"]) == len(p["B"]) == 3: continue      # one for each expert, stored in more than one order
         if set(p) != {"A", "B"} or len(p["A"]) != 2 or len(p["B"]) != 2 or p["A"][0] != p["B"][1]: wrong.append(f"{mod}: A {p.get('A')} and B {p.get('B')} don't fit together"); continue
         ranks[mod] = p["A"][0]; t = shapes.get(mod + ".weight") or shapes.get(f"model.{mod}.weight")      # some are trained on the inner model
         if t is None: missing.append(mod); continue
         if len(t["shape"]) != 2 or t["dtype"] in ("U8", "I8"): continue      # quantized base, its stored shape isn't the layer's shape
         want, have = [p["B"][0], p["A"][1]], t["shape"]; compared += 1
         if want != have and not (cfg.get("fan_in_fan_out") and want == have[::-1]): wrong.append(f"{mod}: made for a {want} layer, the base has {have}")
-    if wrong: say("fail", "wrong-shape", name, f"{len(wrong)} of {len(pairs)} layers don't fit. {wrong[0]}")
+    if wrong: say("fail", "wrong-shape", name, f"{len(wrong)} of {len(pairs)} layers don't fit. {wrong[0]}" + (f" (looked up in {copy}, a public copy)" if copy else ""))
     if shapes and missing and compared: say("warn", "unknown-layer", name, f"{len(missing)} layers aren't in the base model: {missing[0]}")
     if pairs and not compared and not wrong: say("info", "weights", name, "couldn't compare layer shapes with the base model.")
     stated = {cfg.get("r"), *(cfg.get("rank_pattern") or {}).values()}; odd = sorted(set(ranks.values()) - stated)
     if odd: say("warn", "rank", name, f"has rank {odd}, but the config says {cfg.get('r')}.")
-    if isinstance(src, Folder): check_numbers(src, name, head, start, say)
+    (check_numbers if isinstance(src, Folder) else peek_numbers)(src, name, head, start, say)
     return ranks
 
 
+KINDS = {"F64": "<f8", "F32": "<f4", "F16": "<f2"}
+
+
+def look(raw, dtype):
+    """(has NaN or infinity, is all zeros) for the raw bytes of a tensor."""
+    if dtype == "BF16": x = np.frombuffer(raw, "<u2"); return ((x & 0x7F80) == 0x7F80).any(), not (x & 0x7FFF).any()
+    x = np.frombuffer(raw, KINDS[dtype]); return not np.isfinite(x).all(), not x.any()
+
+
+def report(name, head, broken, zero, seen, say):
+    ups = [k for k in head if "lora_B" in k]; only = all("lora_A" in k or "lora_B" in k for k in head)
+    if broken: say("fail", "broken-numbers", name, f"{len(broken)} tensors contain NaN or infinity: {broken[0]}")
+    if zero and len(zero) == seen and only: say("fail", "does-nothing", name, f"all {len(ups)} layers are zeros, so the model behaves exactly like the base." if seen == len(ups) else f"is all zeros in the {seen} of {len(ups)} layers that were read, so it probably changes nothing.")
+    elif zero: say("warn", "untrained", name, f"{len(zero)} layers are all zeros, so they change nothing: {zero[0]}")
+
+
 def check_numbers(src, name, head, start, say):
-    kinds, broken, zero = {"F64": "<f8", "F32": "<f4", "F16": "<f2"}, [], []; data = np.memmap(src.path / name, np.uint8, "r")
+    broken, zero = [], []; data = np.memmap(src.path / name, np.uint8, "r")
     for k, v in head.items():
-        a, b = (start + x for x in v["data_offsets"])
-        if v["dtype"] == "BF16": x = data[a:b].view("<u2"); bad = ((x & 0x7F80) == 0x7F80).any(); none = not (x & 0x7FFF).any()
-        elif v["dtype"] in kinds: x = data[a:b].view(kinds[v["dtype"]]); bad = not np.isfinite(x).all(); none = not x.any()
-        else: continue
+        if v["dtype"] != "BF16" and v["dtype"] not in KINDS: continue
+        a, b = (start + x for x in v["data_offsets"]); bad, none = look(data[a:b], v["dtype"])
         if bad: broken.append(k)
         elif none and "lora_B" in k: zero.append(k)
-    if broken: say("fail", "broken-numbers", name, f"{len(broken)} tensors contain NaN or infinity: {broken[0]}")
-    if zero: say("warn", "untrained", name, f"{len(zero)} layers are all zeros, so they change nothing: {zero[0]}")
+    report(name, head, broken, zero, sum("lora_B" in k for k in head), say)
+
+
+def peek_numbers(src, name, head, start, say):
+    """The same without downloading everything: the start of six layers, and all of them only if those are zeros."""
+    ups = [k for k, v in head.items() if "lora_B" in k and (v["dtype"] == "BF16" or v["dtype"] in KINDS)]; ups = ups[::max(1, -(-len(ups) // 6))]; broken, zero = [], []
+    with src.open(name) as f:
+        def part(k, most=None): a, b = head[k]["data_offsets"]; f.seek(start + a); return look(f.read(min(b - a, most or b - a)), head[k]["dtype"])
+        for k in ups:
+            bad, none = part(k, 4096)
+            if bad: broken.append(k)
+            elif none: zero.append(k)
+        if len(zero) == len(ups): zero = [k for k in zero if part(k)[1]]
+        else: zero = []      # a few zeros at the start of one layer say nothing
+    report(name, head, broken, zero, len(ups), say)
 
 
 # ---------- chat template ----------
@@ -189,10 +278,16 @@ def templates(src):
     return out
 
 
+class Generation(jinja2.ext.Extension):
+    """{% generation %} marks the answer for training and prints it as it is. Only Hugging Face's own loader knows it."""
+    tags = {"generation"}
+    def parse(self, parser): line = next(parser.stream).lineno; return N.Scope(parser.parse_statements(("name:endgeneration",), drop_needle=True), lineno=line)
+
+
 @lru_cache(None)
 def jinja(year=2026):
     def stop(msg): raise jinja2.TemplateError(msg)
-    env = jinja2.sandbox.ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols])
+    env = jinja2.sandbox.ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=[jinja2.ext.loopcontrols, Generation])
     env.filters["tojson"] = lambda x, indent=None, **_: json.dumps(x, ensure_ascii=False, indent=indent)
     env.globals.update(raise_exception=stop, strftime_now=datetime.datetime(year, 1, 1).strftime, bos_token="", eos_token="<|im_end|>")
     return env
@@ -260,7 +355,7 @@ def reaction(text, *words):
         with_, without = spots(ask.format(x)), spots(ask.format(blank))
         for where in with_:
             a, b = render(text, with_[where]), render(text, without[where])
-            if hide(a) != hide(b): return where, changed(b.replace(blank, x), a)
+            if hide(a) != hide(b) and b.replace(blank, x) != a: return where, changed(b.replace(blank, x), a)
     return None
 
 
@@ -270,7 +365,9 @@ def changed(a, b):
 
 
 def check_template(src, base, say):
-    mine, theirs = templates(src), templates(base) if base else {}
+    mine = templates(src)
+    try: theirs = templates(base) if base and mine else {}
+    except Locked: theirs = {}
     for slot, (file, text) in mine.items():
         other = theirs.get(slot) or theirs.get("default")
         check_one(file if slot == "default" else f"{file} [{slot}]", text, other and other[1], say)
@@ -321,8 +418,11 @@ def check_config(src, cfg, say):
 
 
 def check_tokens(src, base, say):
-    get = lambda s: {i: t.get("content") for i, t in read_json(s, "tokenizer_config.json").get("added_tokens_decoder", {}).items()}
-    mine, theirs = get(src), get(base); moved = [i for i in mine if i in theirs and mine[i] != theirs[i]]
+    words = lambda s: {i: t.get("content") for i, t in read_json(s, "tokenizer_config.json").get("added_tokens_decoder", {}).items()}
+    mine = words(src)
+    try: theirs = words(base) if mine else {}
+    except Locked: return
+    moved = [i for i in mine if i in theirs and mine[i] != theirs[i]]
     if moved: say("warn", "token-changed", "tokenizer_config.json", f"{len(moved)} special tokens mean something else here. Token {moved[0]} is {mine[moved[0]]!r}, the base has {theirs[moved[0]]!r}.")
 
 
@@ -335,7 +435,10 @@ def lint(src, base=None):
     if not cfg: say("fail", "no-config", "adapter_config.json", "is missing or unreadable, so this isn't a usable adapter.")
     else:
         repo = part("adapter_config.json", check_config, src, cfg, say)
-        if base is None and repo: base = part(f"base model {repo}", hub, repo)
+        if base is None and repo:
+            try: base = hub(repo)
+            except Gone: say("warn", "base-gone", "adapter_config.json", f"was made for {repo}, which isn't on Hugging Face, or only for its owner. Without it the adapter is useless.")
+            except Exception as e: say("warn", "not-checked", f"base model {repo}", f"couldn't be opened ({type(e).__name__}: {str(e)[:120]})")
         ranks = part("weights", check_weights, src, base, cfg, say) or {}
     part("chat template", check_template, src, base, say)
     if base: part("special tokens", check_tokens, src, base, say)
@@ -353,6 +456,7 @@ def main():
     p.add_argument("--base", help="folder or name of the base model, if the adapter doesn't say"); p.add_argument("--json", action="store_true"); a = p.parse_args()
     find = lambda x: Folder(x) if Path(x).is_dir() else hub(x)
     try: r = lint(find(a.adapter), find(a.base) if a.base else None)
+    except (Gone, Locked) as e: print(f"can't open it: {'the repo is locked, accept its terms and log in' if isinstance(e, Locked) else 'no such repo'}: {safe(e)}", file=sys.stderr); sys.exit(2)
     except Exception as e: print(f"can't open it: {safe(e)[:300]}", file=sys.stderr); sys.exit(2)
     if a.json: print(json.dumps(r, indent=1))
     else:
